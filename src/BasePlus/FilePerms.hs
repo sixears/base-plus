@@ -22,15 +22,22 @@ import Prelude  ( error )
 
 -- base --------------------------------
 
-import Control.Monad  ( fail )
-import Data.Bits      ( complement, (.&.), (.|.), (.>>.) )
-import Data.Char      ( Char, isAlpha, isOctDigit, digitToInt )
-import Data.Functor   ( void )
-import GHC.Real       ( Integral )
+import Control.Applicative  ( optional )
+import Control.Monad        ( fail )
+import Data.Bits            ( complement, (.&.), (.|.), (.>>.) )
+import Data.Char            ( Char, isAlpha, isOctDigit, digitToInt )
+import Data.Functor         ( void )
+import Data.List            ( intersect, intersperse, isInfixOf, sort, unwords
+                            , words )
+import GHC.Real             ( Integral )
 
 -- base-unicode-symbols ----------------
 
-import Prelude.Unicode  ( (×) )
+import Prelude.Unicode  ( (×), (∈), (≠) )
+
+-- containers --------------------------
+
+import Data.Containers.ListUtils  ( nubOrd )
 
 -- more-unicode ------------------------
 
@@ -39,8 +46,13 @@ import Data.MoreUnicode.Bool         ( pattern 𝓕, pattern 𝓣 )
 import Data.MoreUnicode.Char         ( ℂ )
 import Data.MoreUnicode.Either       ( 𝔼, pattern 𝓛, pattern 𝓡 )
 import Data.MoreUnicode.Monoid       ( ф, ю )
+import Data.MoreUnicode.Semigroup    ( (◇) )
 import Data.MoreUnicode.String       ( 𝕊 )
 import Data.MoreUnicode.Text         ( 𝕋 )
+
+-- natural -----------------------------
+
+import Natural.Length  ( ỻ )
 
 -- parsers -----------------------------
 
@@ -52,7 +64,7 @@ import Test.Tasty  ( TestTree, defaultMain, testGroup )
 
 -- tasty-hunit -------------------------
 
-import Test.Tasty.HUnit  ( Assertion,(@?=),assertBool,assertFailure,testCase )
+import Test.Tasty.HUnit  ( (@?=), assertBool, assertFailure, testCase )
 
 -- text --------------------------------
 
@@ -60,62 +72,69 @@ import qualified  Data.Text  as  T
 
 -- tfmt --------------------------------
 
-import Text.Fmt  ( fmt, fmtT )
+import Text.Fmt  ( fmt )
 
 -- trifecta ----------------------------
 
-import Text.Trifecta  ( Parser, Result( Failure, Success )
+import Text.Trifecta  ( Parser, ErrInfo( _errDoc ), Result( Failure, Success )
                       , char, choice, eof, oneOf, option, parseString, satisfy
-                      , sepBy1, spaces, string, try, unexpected
+                      , sepBy1, spaces, try, unexpected
                       )
 
 --------------------------------------------------------------------------------
 
 -- testing helpers -----------------------------------------
 
-{-| check the value of a successful parse -}
-(~~) ∷ (Eq α, Show α, Integral α) => Result α → α → Assertion
-(Success x) ~~ y = assertBool ([fmt|0o%04o ≡ 0o%04o|] x y) (x ≡ y)
-(Failure x) ~~ _ = assertFailure (show x)
+{-| test that a parse is successful, and produced the expected result -}
+checkSuccessfulParse ∷ (Eq α,Show α,Integral α) => (Parser α, 𝕊) → α → TestTree
+checkSuccessfulParse (parser,input) expect = testCase (show input) $
+  -- we need the eof here to check that the input string is fully consumed
+  case parseString (parser ⋪ eof) ф input of
+    Failure err → assertFailure $ show err
+    Success result →
+      assertBool ([fmt|0o%04o ≡ 0o%04o|] result expect) (result ≡ expect)
 
 ----------------------------------------
 
-{-| check the value of a successful parse -}
-(~~~) ∷ (Eq α, Show α, Integral α) => (Parser α, 𝕊) → α → TestTree
-(p,x) ~~~ exp = testCase (show x) $
-  case parseString (p ⋪ eof) ф x of
-    Success r → assertBool ([fmt|0o%04o ≡ 0o%04o|] r exp) (r ≡ exp)
-    Failure e → assertFailure (show e)
-{-
-(p, Success x) ~~~ y = testCase (show x) $
-  let x' = parseString p ф x
-  in  assertBool ([fmt|0o%04o ≡ 0o%04o|] x' y) (x' ≡ y)
-(p, Failure x) ~~~ _ = testCase (show x) $ assertFailure (show x)
--}
+{-| check that a parse fails, and that `msg` is an infix of the resultant error
+ -}
+checkUnsuccessfulParse ∷ HasCallStack => (Parser α,𝕊) → 𝕊 → TestTree
+checkUnsuccessfulParse (parser,str) msg =
+  let msg' = [fmt|%w : %s|] str msg
+  in  testCase msg' $
+    -- we need the eof here to check that the input string is fully consumed
+    let r = parseString (parser⋪eof) ф str
+    in  case r of
+      Success _ → assertFailure $ [fmt|parse of %s unexpectedly succeeded|] str
+      Failure e → let eMsg = unwords ∘ words $ show (_errDoc e)
+                  in  assertBool ([fmt|"%s" `isInfixOf` "%s"|] msg eMsg)
+                                 (msg `isInfixOf` eMsg)
 
 ----------------------------------------
 
-{-| assert a parse failure -}
-(~!~) ∷ Show α => Result α → 𝕊 → Assertion
-(Failure _) ~!~ _ = return ()
-(Success x) ~!~ y =
-  assertFailure $ ю ["expected failure for ", show y, ", got ", show x]
+{-| check that a parse fails, do not check the error msg -}
+checkFailedParse ∷ HasCallStack => (Parser α,𝕊) → 𝕊 → TestTree
+checkFailedParse (parser,str) msg =
+  let failed (Failure _) = 𝓣
+      failed (Success _) = 𝓕
+  -- we need the eof here to check that the input string is fully consumed
+      msg' = [fmt|%w : %s|] str msg
+  in  testCase msg' $ assertBool str (failed $ parseString (parser⋪eof) ф str)
 
 ----------------------------------------
 
-(‼) ∷ (Parser α,𝕊) → 𝕊 → TestTree
-(p,str) ‼ msg =
-  let isFailure (Failure _) = 𝓣
-      isFailure (Success _) = 𝓕
-  in  testCase msg $ assertBool str (isFailure $ parseString (p⋪eof) ф str)
-
+{-| error message for trying to use, e.g., u-x without a prior u+a -}
+priorSettingClause ∷ ℂ → 𝕊
+priorSettingClause u =
+  unwords [ "attempt to use '-' clause on user \""◇ [u] ◇ "\" without prior"
+          , "setting clause for this user" ]
 
 ------------------------------------------------------------
 
 -- | 0777 or 07777; the leading '0' is mandatory.
 octalMode ∷ Parser Word16
 octalMode = do
-  _  ← char '0'
+  _  ← char '0' ⋪ optional (char 'o')
   ds ← some (satisfy isOctDigit)
   let val = foldl' (\acc d → acc×8 + fromIntegral (digitToInt d)) (0∷Word16) ds
   if val > 0o7777
@@ -126,16 +145,27 @@ octalMode = do
 
 octalModeTests ∷ TestTree
 octalModeTests =
-  testGroup "octalMode" $
-    [ testCase "plain octal 0777" $
-        parseString (octalMode ⋪ eof) ф "0777" ~~ 0o777
-    , testCase "octal with special bits 07777" $
-        parseString (octalMode ⋪ eof) ф "07777" ~~ 0o7777
-    , testCase "octal without leading zero is rejected" $
-        parseString (octalMode ⋪ eof) ф "777" ~!~ "octalMode:777"
-    , testCase "octal above 07777 is rejected" $
-        parseString (octalMode ⋪ eof) ф "010000" ~!~ "octalMode:010000"
-    ]
+  let (≈) ∷ HasCallStack => 𝕊 → Word16 → TestTree
+      input ≈ expect = checkSuccessfulParse (octalMode,input) expect
+      (‼) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      s ‼ m = checkUnsuccessfulParse (octalMode, s) m
+      (¡) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      perms ¡ m = checkFailedParse (filePermsParser, perms) m
+  in  testGroup "octalMode" $
+        [ "0777"    ≈ 0o777
+        , "0o777"   ≈ 0o777
+        , "07777"   ≈ 0o7777
+        , "0o7777"  ≈ 0o7777
+
+        , "0777x"   ¡ "cruft check"
+        , "0778"    ¡ "octal chars only, please"
+        , "077770"  ¡ "cruft check"
+        , "777"     ¡ "octal without leading zero is rejected"
+        , "o777"    ¡ "octal without leading zero is rejected"
+
+        , "010000"  ‼ "unexpected octal perms larger than 07777"
+        , "0o10000" ‼ "unexpected octal perms larger than 07777"
+        ]
 
 --------------------
 
@@ -192,27 +222,28 @@ lsMode = do
 
 lsModeTests ∷ TestTree
 lsModeTests =
-  testGroup "lsMode"
-    [ testCase "plain permissions rwxr-xr--" $
-        parseString (lsMode ⋪ eof) ф "rwxr-xr--" ~~ 0o754
-    , testCase "special bits --------T" $
-        parseString (lsMode ⋪ eof) ф "--------T" ~~ 0o1000
-    , testCase "special bits --------t" $
-        parseString (lsMode ⋪ eof) ф "--------t" ~~ 0o1001
-    , testCase "special bits --S------" $
-        parseString (lsMode ⋪ eof) ф "--S------" ~~ 0o4000
-    , testCase "special bits --s------" $
-        parseString (lsMode ⋪ eof) ф "--s------" ~~ 0o4100
-    , testCase "special bits -----S---" $
-        parseString (lsMode ⋪ eof) ф "-----S---" ~~ 0o2000
-    , testCase "special bits -----s---" $
-        parseString (lsMode ⋪ eof) ф "-----s---" ~~ 0o2010
-    , testCase "normal bits rwxr--r-x" $
-        parseString (lsMode ⋪ eof) ф "rwxr--r-x" ~~ 0o0745
-    , testCase "special bits rwsr-Sr-t" $
-        parseString (lsMode ⋪ eof) ф "rwsr-Sr-t" ~~ (0o0745.|.0o4100.|.0o2000.|.0o1001)
-    ]
+  let (≈) ∷ HasCallStack => 𝕊 → Word16 → TestTree
+      input ≈ expect = checkSuccessfulParse (lsMode ⋪ eof,input) expect
+      (¡) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      perms ¡ msg = checkFailedParse (filePermsParser, perms) msg
 
+  in  testGroup "lsMode"
+        [ "rwxr-xr--"  ≈ 0o754
+        , "--------T"  ≈ 0o1000
+        , "--------t"  ≈ 0o1001
+        , "--S------"  ≈ 0o4000
+        , "--s------"  ≈ 0o4100
+        , "-----S---"  ≈ 0o2000
+        , "-----s---"  ≈ 0o2010
+        , "rwxr--r-x"  ≈ 0o0745
+        , "rwsr-Sr-t"  ≈ (0o0745 .|. 0o4100 .|. 0o2000 .|. 0o1001)
+        , "rwxr-xr-"   ¡ "too few characters"
+        , "rwxr-xr---" ¡ "too many characters"
+        , "rwxrgxr--"  ¡ "that g doesn't belong there"
+        , "rxwr-xr--"  ¡ "x, w in the wrong positions"
+        , "rwxr–xr--"  ¡ "that's an en-dash, not a hyphen"
+        , "rwxr—xr--"  ¡ "that's an em-dash, not a hyphen"
+        ]
 
 ----------------------------------------
 
@@ -277,7 +308,7 @@ lsModeTests =
 
 -}
 
--- | e.g. u+rw,g-w,o=a,u+s,+t,u=rwS ; empty who-list defaults to 'a' (all of ugo).
+-- | e.g. u+rw,g-w,o=a,u+s,+t,u=rS; empty who-list defaults to 'a' (all of ugo).
 --
 -- Permission letters:
 --   's' → x on affected classes, plus setuid (u) / setgid (g)
@@ -305,14 +336,18 @@ chmodMode = do
     applyClause ∷ (Word16,Word16) → (Word16,ℂ,Word16) → Parser (Word16,Word16)
     applyClause (m,users_so_far) (who, op, perms) =
       let pp     = perms .&. who -- the perms; applied to specific user(s)
+          ecl w  = [fmt|attempt to use '-' clause on user %w without prior %s|]
+                     (unWho w) "setting clause for this user"
           result ∷ (𝔼 𝕊 Word16)
           result = case op of
                      '+' → 𝓡 $ m .|. pp
-                     '/' → 𝓡 $ m .|. (complement pp .&. who .&. 0o0777) -- 0o0777 to mask out the special bits, which do not partake
+                     '/' → -- 0o0777 to mask out the special bits, which do not
+                           -- partake
+                           𝓡 $ m .|. (complement pp .&. who .&. 0o0777)
                      '=' → 𝓡 $ m .|. (who .&. pp)
                      '-' → if users_so_far .&. who ≡ 0
-                       then 𝓛 $ [fmt|attempt to use '-' clause on user %w without prior setting clause|] (unWho who)
-                       else 𝓡 $ m .&. (complement pp) -- m .|. -- (who - pp)
+                           then 𝓛 $ ecl who
+                           else 𝓡 $ m .&. (complement pp)
                      _   → 𝓛 $ [fmt|chmodMode applyClause op %w|] op
       in either fail (\ r → return (r,users_so_far .|. who)) result
 
@@ -320,8 +355,20 @@ chmodMode = do
 -- requests?
 
     whoParser = do
+{-
       ws ← some (oneOf "ugo") ∤ string "a"
       return (foldr ((.|.) ∘ whoBit) 0 ws)
+-}
+      ws ← some (oneOf "ugoa")
+      let nub_ws = nubOrd ws
+          intsct_ugo = intersect nub_ws "ugo"
+      when (ỻ nub_ws ≠ ỻ ws) $
+        fail ([fmt|duplicate who specifiers found in '%s'|] ws)
+      when ('a' ∈ ws ∧ 0 ≠ ỻ intsct_ugo) $
+        fail $ [fmt|'a' may not be combined with %s in %s|]
+               (intersperse '/' $ sort intsct_ugo) ws
+      return (foldr ((.|.) ∘ whoBit) 0 ws)
+
     whoBit 'u' = 0o4700
     whoBit 'g' = 0o2070
     whoBit 'o' = 0o1007
@@ -333,39 +380,44 @@ chmodMode = do
     -- Expand s/S/t/T into concrete bits per the who-list.
     permsParser ∷ Word16 → Parser Word16
     permsParser who = do
---      ps ← many (oneOf "rwxstSTa")
--- --      ps ← choice [ try (many (oneOf "rwxstST")), (many (oneOf "stSTa")) ]
-
-    -- Termination test: input ended, or next char is not alphabetic.
-    -- `lookAhead` consumes nothing in either case.
+    -- Termination test: either the input ended, or next the char is not
+    -- alphabetic. `lookAhead` consumes nothing in either case.
       let end_of_token ∷ Parser ()
           end_of_token = eof ∤ void (lookAhead (satisfy (not ∘ isAlpha)))
 
-      -- don't allow mixing of 'rwx' with 'a'
-
-      -- ‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼
+      -- ‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼
 
       -- likewise, sttT don't make sense with x, as sStT imply x or not
 
-      -- ‼¡‼ check that we don't mix ST with a, as the a implies st ‼¡‼
+      -- ‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼
 
-      -- ‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼‼¡‼
-
---      ps ← choice [try (some (oneOf "rwxstST") {- <* eof -}), (some (oneOf "stSTa") {- <* eof -})]
-      ps ← choice [try (some (oneOf "rwxstST") ⋪ end_of_token), (some (oneOf "stSTa") ⋪ end_of_token)]
-      let base     = foldr ((.|.) ∘ permBit)     0 ps
+      ps ← choice [try (some (oneOf "rwxstSTa") ⋪ end_of_token)]
+      let nub_ps   = nubOrd ps
+          base     = foldr ((.|.) ∘ permBit)     0 ps
           specials = foldr ((.|.) ∘ specialBit who) 0 ps
+          intsct_rwx = intersect nub_ps "rwx"
+          intsct_ST  = intersect nub_ps "ST"
+      -- these tests seem a bit agricultural, I had originally had these kinds
+      -- of things fail to parse: but this way, we get much clearer error
+      -- messages
+      when (ỻ nub_ps ≠ ỻ ps) $
+        fail ([fmt|duplicate permissions found in '%s'|] ps)
+      when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_rwx) $
+        fail $ [fmt|'a' may not be combined with %s in %s|]
+               (intersperse '/' $ sort intsct_rwx) ps
+      when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
+        fail $ [fmt|'a' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
+      when ('x' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
+        fail $ [fmt|'x' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
       return (base .|. specials)
 
-
-
     permBit ∷ Char → Word16
-    permBit 'r' = 0o444
-    permBit 'w' = 0o222
-    permBit 'x' = 0o111
-    permBit 'a' = 0o777
-    permBit 's' = 0o110          -- implies x on the affected classes
-    permBit 't' = 0o001          -- ditto, for the sticky variant
+    permBit 'r' = 0o0444
+    permBit 'w' = 0o0222
+    permBit 'x' = 0o0111
+    permBit 'a' = 0o0777
+    permBit 's' = 0o0110          -- implies x on the affected classes
+    permBit 't' = 0o0001          -- ditto, for the sticky variant
     permBit 'S' = 0              -- 'S' contributes no permission bits
     permBit 'T' = 0              -- 'T' contributes no permission bits
     permBit c   = error $ [fmt|chmodMode permBit op %w|] c
@@ -386,20 +438,22 @@ chmodMode = do
 
 chmodModeTests ∷ TestTree
 chmodModeTests =
-  let x ≈ y = (chmodMode ⋪ eof,x) ~~~ y
+  let (≈) ∷ HasCallStack => 𝕊 → Word16 → TestTree
+      input ≈ expect = checkSuccessfulParse (chmodMode ⋪ eof,input) expect
 
-      (‼‼) ∷ 𝕊 → 𝕊 → TestTree
-      s ‼‼ m = (chmodMode, s) ‼ [fmt|%w : %s|] s m
+      (‼) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      perms ‼ msg = checkUnsuccessfulParse (chmodMode, perms) msg
 
   in  testGroup "chmodMode"
         [ "u+r"   ≈ 0o400
         , "u+x"   ≈ 0o100
+        , "u+xx"  ‼ "duplicate permissions found in 'xx'"
         , "u=w"   ≈ 0o200
         , "u/x"   ≈ 0o600
         , "u+rw"  ≈ 0o600
 
         , "u+rw,g/w,o+x" ≈ 0o651
-        , "u+rw,g/w,o-x" ‼‼ "o-x without prior 'o' should fail"
+        , "u+rw,g/w,o-x" ‼ priorSettingClause 'o'
         , "ug+wx" ≈ 0o330
         , "a+rx"  ≈ 0o555
         , "a=rx"  ≈ 0o555
@@ -407,30 +461,39 @@ chmodModeTests =
         , "+rx"  ≈ 0o555
         , "=rx"  ≈ 0o555
         , "/w"  ≈ 0o555
-        , "ga+rx" ‼‼ "cannot mix 'a' with other who"
-        , "g+rxa" ‼‼ "cannot mix 'a' with other perms"
+        , "ga+rx" ‼ "'a' may not be combined with g in ga"
+        , "gg+rx" ‼ "duplicate who specifiers found in 'gg'"
+        , "g+rxa" ‼ "'a' may not be combined with r/x in rxa"
         , "g+sa,o=rx" ≈ 0o2075
 
-        ,   "g+rx" ≈ 0o050
-        ,   "u+rw,g+rw" ≈ 0o660
-        ,   "g/r" ≈ 0o030
-        ,   "o=a" ≈ 0o007
-        , "g-r" ‼‼ "leading '-' should fail"
-        , "u+x,g-r" ‼‼ "leading '-' should fail (absent g+)"
+        , "g+aw"  ‼ "'a' may not be combined with w in aw"
+        , "g+awr" ‼ "'a' may not be combined with r/w in aw"
+        , "g+aS"  ‼ "'a' contradicts S in aS"
+        , "g+aST" ‼ "'a' contradicts S,T in aST"
+        , "g+xST" ‼ "'x' contradicts S,T in xST"
+        , "g+xT"  ‼ "'x' contradicts T in xT"
+
+        , "g+rx" ≈ 0o050
+        , "u+rw,g+rw" ≈ 0o660
+        , "g/r" ≈ 0o030
+        , "o=a" ≈ 0o007
         , "g+x,g-r" ≈ 0o010
         , "g+a,g-r" ≈ 0o030
         , "a+x,g-r" ≈ 0o111
         , "a+a,g-r" ≈ 0o737
 
         , "a+x,g-r" ≈ 0o111
-        , "o=a,g-w" ‼‼ "'-' g should fail after (only) o clause"
         , "go=a,g-w" ≈ 0o057
         , "a=a,g-w" ≈ 0o757
-
         , "a+rw,g-w" ≈ 0o646
-        , "u+rw,g-w" ‼‼ "'-' g should fail due to only prior (u) clause"
-        , "u+rw,g-w,o=a" ‼‼ "'-' g should fail due to only prior (u) clause"
-        , "u+rw,o=a,g-w" ‼‼ "'-' g should fail due to only prior (u+o) clauses"
+
+        , "g-r"          ‼ priorSettingClause 'g'
+        , "u+x,g-r"      ‼ priorSettingClause 'g'
+        , "o=a,g-w"      ‼ priorSettingClause 'g'
+        , "u+rw,g-w"     ‼ priorSettingClause 'g'
+        , "u+rw,g-w,o=a" ‼ priorSettingClause 'g'
+        , "u+rw,o=a,g-w" ‼ priorSettingClause 'g'
+
         , "u+rw,a=a,g-w" ≈ 0o757
         , "a+rw,o-w" ≈ 0o664
         , "u+x" ≈ 0o0100
@@ -482,7 +545,9 @@ permLSTxt p =
 
 permLSTxtTests ∷ TestTree
 permLSTxtTests =
-  let x ≈ s = testCase ([fmt|0o%04o ≈ %w|] x s) $ permLSTxt x @?= s
+  let (≈) ∷ HasCallStack => Word16 → 𝕋 → TestTree
+      input ≈ expect =
+        testCase ([fmt|0o%04o ≈ %w|] input expect) $ permLSTxt input @?= expect
   in  testGroup "permLSTxt" $
         [ 0o0000 ≈ "---------"
         , 0o0333 ≈ "-wx-wx-wx"
@@ -506,54 +571,40 @@ parseFilePerms = parseString filePermsParser ф
 
 parseFilePermsTests ∷ TestTree
 parseFilePermsTests =
-  let perms ≈ exp = case (parseFilePerms perms) of
-        Success r → testCase perms $ do
+  let perms ≈ exp = testCase perms $ case (parseFilePerms perms) of
+        Failure e →  assertFailure ("failed: " ◇ show e)
+        Success r →
           assertBool ([fmt|expected: 0o%04o, got 0o%04o|] exp r) (r ≡ exp)
+
+      (‼) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      perms ‼ m = checkUnsuccessfulParse (filePermsParser, perms) m
+      (¡) ∷ HasCallStack => 𝕊 → 𝕊 → TestTree
+      perms ¡ m = checkFailedParse (filePermsParser, perms) m
+
   in  testGroup "parseFilePerms" $
-        [ -- 0o0000 ≈ "---------"
---          testCase "special bits rwsr-Sr-t" $
---            (parseFilePerms "rwsr-Sr-t") @?= Success (0o7744, 𝓕)
-          "rwsr-Sr-t" ≈ 0o7744
+        [ -- octal mode tests --
+          "0777" ≈ 0o777
+        , "0o777" ≈ 0o777
+        , "07777" ≈ 0o7777
+        , "0o7777" ≈ 0o7777
+        , "7777" ¡ "missing leading 0"
+        , "010000" ‼ "octal perms larger than 07777"
+        , "0o10000" ‼ "octal perms larger than 07777"
+
+        -- ls mode tests --
+        , "rwxr-xr--" ≈ 0o0754
+        , "rwsr-Sr-t" ≈ 0o7745
+
+        -- chmod mode tests --
+        , "u+rw,g-w,o=a" ‼ priorSettingClause 'g'
+        , "u+rw,g/w,o=a" ≈ 0o0657
+        , "u+s,+t"       ≈ 0o5101
+        , "+s,+t"        ≈ 0o7111
+        , "u=rwS,o=rT"   ≈ 0o5604
+        , "-w"           ¡ "no user specified for -w"
         ]
 
 -- tests ---------------------------------------------------
-
-{-
-A few notes on the cases:
-0777 — the basic octal path; Bool is False.
-07777 — confirms all four high bits (setuid, setgid, sticky, and the leading octal digit) round-trip.
-777 — the mandatory-leading-zero rule: this must fail (the octal branch insists on char '0', and 777 matches nothing else).
-010000 — the range check in octalMode.
-rwxr-xr-- — a plain ls triplet expansion, 0754.
-rwsr-Sr-t — exercises all four special-bit letters at once: setuid+setgid with execute (s), setgid without execute (S), sticky with execute (t); equals 0o7774 = rws r-S r-t → 4 2 7 octal digits... more precisely 0o4000 .|. 0o2000 .|. 0o0774 = 0o7774? Let me be precise: user rws = 0o700 + 0o4000, group r-S = 0o040 + 0o2000 (no group execute), other r-t = 0o004 + 0o1000 (no other execute) → 0o4000 .|. 0o2000 .|. 0o1000 .|. 0o744 = 0o7744. So the expected literal should be 0o7744, not 0o7774 — please use:
-
-
-      , testCase "special bits rwsr-Sr-t" $
-          ok (parseFilePerms "rwsr-Sr-t") @?= (0o7744, 𝓕)
-
-u+rw,g-w,o=a — the multi-clause example from your original spec; applied from base 0 it yields 0644, Bool True.
-u+s,+t — lowercase s/t imply execute: setuid + x on user, sticky + x on other → 0o4101 .|. 0o1000 = 0o5101. Correction to my expectation above: u+s gives 0o4111? No — u+s sets setuid and x only for user → 0o4000 .|. 0o100 = 0o4100; +t (who defaults to a) sets sticky and x for all → 0o1000 .|. 0o111 = 0o1111; combined: 0o4100 .|. 0o1111 = 0o5111. So:
-haskell
-Copy
-
-
-      , testCase "s/t imply execute: u+s,+t" $
-          ok (parseFilePerms "u+s,+t") @?= (0o5111, 𝓣)
-
-9. u=rwS,o=rT — the non-standard extension: setuid and sticky without any execute bits → 0o4000 .|. 0o644 .|. 0o1000 = 0o7644. So:
-
-      , testCase "S/T give special bits without execute: u=rwS,o=rT" $
-          ok (parseFilePerms "u=rwS,o=rT") @?= (0o7644, 𝓣)
-
-10. That's nine in the listing above plus the corrected literals — if you want a clean tenth, a good one is the empty who-list with -:
-
-
-      , testCase "empty who-list defaults to 'a': -w" $
-          ok (parseFilePerms "-w") @?= (0o222, 𝓣)
-
-Apologies for the arithmetic wobble mid-answer — the final, correct expectations are: case 6 → 0o7744, case 8 → 0o5111, case 9 → 0o7644. With those substitutions the ten cases are: 0777, 07777, 777 (rejected), 010000 (rejected), rwxr-xr--, rwsr-Sr-t, u+rw,g-w,o=a, u+s,+t, u=rwS,o=rT, and -w.
-
--}
 
 tests ∷ TestTree
 tests = testGroup "FilePerms" [ octalModeTests, lsModeTests
