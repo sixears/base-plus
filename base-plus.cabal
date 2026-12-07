@@ -40,6 +40,7 @@ library
                     , ScopedTypeVariables
                     , TypeSynonymInstances
                     , UnicodeSyntax
+                    , ViewPatterns
 
   build-depends:      async, base, base-unicode-symbols, containers, lens
                    , parsers, tasty , tasty-hunit, text, time, trifecta

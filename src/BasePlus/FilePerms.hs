@@ -25,7 +25,7 @@ import Prelude  ( error )
 import Control.Applicative  ( optional )
 import Control.Monad        ( fail )
 import Data.Bits            ( complement, (.&.), (.|.), (.>>.) )
-import Data.Char            ( Char, isAlpha, isOctDigit, digitToInt )
+import Data.Char            ( isAlpha, isOctDigit, digitToInt, toLower )
 import Data.Functor         ( void )
 import Data.List            ( intersect, intersperse, isInfixOf, sort, unwords
                             , words )
@@ -45,6 +45,7 @@ import Data.MoreUnicode.Applicative  ( (⋪), (⋫), (∤) )
 import Data.MoreUnicode.Bool         ( pattern 𝓕, pattern 𝓣 )
 import Data.MoreUnicode.Char         ( ℂ )
 import Data.MoreUnicode.Either       ( 𝔼, pattern 𝓛, pattern 𝓡 )
+import Data.MoreUnicode.Functor      ( (⊳) )
 import Data.MoreUnicode.Monoid       ( ф, ю )
 import Data.MoreUnicode.Semigroup    ( (◇) )
 import Data.MoreUnicode.String       ( 𝕊 )
@@ -247,6 +248,57 @@ lsModeTests =
 
 ----------------------------------------
 
+whoParser ∷ Parser Word16
+whoParser = do
+  -- in the unlikely event that we add/change this, double-check the
+  -- `unWho` function, which reverses this (for the sake of error
+  -- messages) - but will error if it hits an unexpected value
+  let whoBit 'u' = 0o4700
+      whoBit 'g' = 0o2070
+      whoBit 'o' = 0o1007
+      whoBit 'a' = 0o7777
+      whoBit c   = error $ [fmt|chmodMode whoBit op %w|] c
+
+  ws ← some (oneOf "ugoa")
+  let nub_ws = nubOrd ws
+      intsct_ugo = intersect nub_ws "ugo"
+  when (ỻ nub_ws ≠ ỻ ws) $
+    fail ([fmt|duplicate who specifiers found in '%s'|] ws)
+  when ('a' ∈ ws ∧ 0 ≠ ỻ intsct_ugo) $
+    fail $ [fmt|'a' may not be combined with %s in %s|]
+           (intersperse '/' $ sort intsct_ugo) ws
+  return (foldr ((.|.) ∘ whoBit) 0 ws)
+
+-- Clearly, if we miss a possibility here, we're in trouble.  By inspection, I
+-- assert that we've covered all the possible values; being the sum "ORs" of the
+-- values that `whoParser` may emit.
+unWho ∷ Word16 → 𝕊
+unWho 0o1007 = "o"
+unWho 0o2070 = "g"
+unWho 0o3077 = "go"
+unWho 0o4700 = "u"
+unWho 0o5707 = "uo"
+unWho 0o6770 = "ug"
+unWho 0o7777 = "a"
+unWho x      = error $ [fmt|unknown unWho: 0o%04o|] x
+
+----------------------------------------
+
+specialBit ∷ ℂ → 𝕊 → Word16 → ℂ → Parser Word16
+specialBit op ps who c =
+  let w = unWho who
+      emsg = [fmt|'%s' is not applicable to %s in %s%s%s|] [c] w w [op] ps
+  in  case toLower c of
+        -- 's'/'S': setuid for u, setgid for g
+        's' | who .&. 0o0770 ≠ 0 → return $ 0o6000 .&. who
+            | otherwise          → fail $ emsg
+        -- 't'/'T': sticky (o or 'a')
+        't' | who .&. 0o1000 ≠ 0 → return $ 0o1000 .&. who
+            | otherwise          → fail $ emsg
+        _   → return $ 0
+
+----------------------------------------
+
 {-| Parse a mode line as comma-separated sets of permissions on
     user/group/other, read from left-to-right, each of the form
 
@@ -291,6 +343,13 @@ lsModeTests =
     The list of clauses is read from l-r, with later clauses overriding earlier
     clauses.
 
+    We attempt to catch contradictions (e.g., "u+aS", as the 'S' implies no 'x'
+    on the 'u' which contradicts the 'a') but not redundancies/no-ops in
+    applying operations left-to-right (e.g., "a+rx,g-w", where the "g-w" doesn't
+    actually change anything).  **However** we do catch specifically attempts to
+    '-' against users not previously cited, e.g., "u+w,g-r" as this surely
+    suggests a typo.
+
     EXAMPLES:
 
     "u+rw,g/w,o-x"  -  rw-r-xrw-
@@ -322,16 +381,6 @@ chmodMode = do
   return $ fst result
   where
 
-    unWho ∷ Word16 → 𝕊
-    unWho 0o4700 = "u"
-    unWho 0o6770 = "ug"
-    unWho 0o2070 = "g"
-    unWho 0o3077 = "go"
-    unWho 0o1007 = "o"
-    unWho 0o5707 = "uo"
-    unWho 0o7777 = "a"
-    unWho x      = error $ [fmt|unknown unWho: 0o%04o|] x
-
     -- perms at this point is user-generic; it's always 0oXXX
     applyClause ∷ (Word16,Word16) → (Word16,ℂ,Word16) → Parser (Word16,Word16)
     applyClause (m,users_so_far) (who, op, perms) =
@@ -351,35 +400,11 @@ chmodMode = do
                      _   → 𝓛 $ [fmt|chmodMode applyClause op %w|] op
       in either fail (\ r → return (r,users_so_far .|. who)) result
 
--- XXX '-' shouldn't apply to s/t, I think, except for overriding prior (l-r)
--- requests?
-
-    whoParser = do
-{-
-      ws ← some (oneOf "ugo") ∤ string "a"
-      return (foldr ((.|.) ∘ whoBit) 0 ws)
--}
-      ws ← some (oneOf "ugoa")
-      let nub_ws = nubOrd ws
-          intsct_ugo = intersect nub_ws "ugo"
-      when (ỻ nub_ws ≠ ỻ ws) $
-        fail ([fmt|duplicate who specifiers found in '%s'|] ws)
-      when ('a' ∈ ws ∧ 0 ≠ ỻ intsct_ugo) $
-        fail $ [fmt|'a' may not be combined with %s in %s|]
-               (intersperse '/' $ sort intsct_ugo) ws
-      return (foldr ((.|.) ∘ whoBit) 0 ws)
-
-    whoBit 'u' = 0o4700
-    whoBit 'g' = 0o2070
-    whoBit 'o' = 0o1007
-    whoBit 'a' = 0o7777   -- 'a'
-    whoBit c   = error $ [fmt|chmodMode whoBit op %w|] c
-
     opParser = oneOf "+-=/"
 
     -- Expand s/S/t/T into concrete bits per the who-list.
-    permsParser ∷ Word16 → Parser Word16
-    permsParser who = do
+    permsParser ∷ ℂ → {- 𝕊 → -} Word16 → Parser Word16
+    permsParser op who = do
     -- Termination test: either the input ended, or next the char is not
     -- alphabetic. `lookAhead` consumes nothing in either case.
       let end_of_token ∷ Parser ()
@@ -391,15 +416,16 @@ chmodMode = do
 
       -- ‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼
 
-      ps ← choice [try (some (oneOf "rwxstSTa") ⋪ end_of_token)]
+      ps ∷ 𝕊 ← choice [try (some (oneOf "rwxstSTa") ⋪ end_of_token)]
       let nub_ps   = nubOrd ps
           base     = foldr ((.|.) ∘ permBit)     0 ps
-          specials = foldr ((.|.) ∘ specialBit who) 0 ps
           intsct_rwx = intersect nub_ps "rwx"
           intsct_ST  = intersect nub_ps "ST"
       -- these tests seem a bit agricultural, I had originally had these kinds
       -- of things fail to parse: but this way, we get much clearer error
       -- messages
+      -- XXX specials ← foldM (\ b c → return $ b .|. specialBit' who c) 0 ps
+      specials ← foldM (\ b c → (b .|.) ⊳ specialBit op ps who c) 0 ps
       when (ỻ nub_ps ≠ ỻ ps) $
         fail ([fmt|duplicate permissions found in '%s'|] ps)
       when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_rwx) $
@@ -411,7 +437,7 @@ chmodMode = do
         fail $ [fmt|'x' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
       return (base .|. specials)
 
-    permBit ∷ Char → Word16
+    permBit ∷ ℂ → Word16
     permBit 'r' = 0o0444
     permBit 'w' = 0o0222
     permBit 'x' = 0o0111
@@ -422,18 +448,11 @@ chmodMode = do
     permBit 'T' = 0              -- 'T' contributes no permission bits
     permBit c   = error $ [fmt|chmodMode permBit op %w|] c
 
-    specialBit ∷ Word16 → Char → Word16
-    specialBit who 's' = 0o6000 .&. who   -- setuid for u, setgid for g
-    specialBit who 'S' = 0o6000 .&. who   -- same, but no x implied
-    specialBit who 't' = 0o1000 .&. who   -- sticky (o or 'a')
-    specialBit who 'T' = 0o1000 .&. who   -- same, but no x implied
-    specialBit _   _   = 0
-
     chmodClause ∷ Parser (Word16,ℂ,Word16)
     chmodClause = do
       who ← option 0o7777 whoParser   -- empty lhs == 'a'
       op ← opParser
-      perms ← permsParser who
+      perms ← permsParser op who
       return (who, op, perms)
 
 chmodModeTests ∷ TestTree
@@ -461,6 +480,9 @@ chmodModeTests =
         , "+rx"  ≈ 0o555
         , "=rx"  ≈ 0o555
         , "/w"  ≈ 0o555
+        , "g+s"   ≈ 0o2010
+        , "o+t"   ≈ 0o1001
+
         , "ga+rx" ‼ "'a' may not be combined with g in ga"
         , "gg+rx" ‼ "duplicate who specifiers found in 'gg'"
         , "g+rxa" ‼ "'a' may not be combined with r/x in rxa"
@@ -469,9 +491,11 @@ chmodModeTests =
         , "g+aw"  ‼ "'a' may not be combined with w in aw"
         , "g+awr" ‼ "'a' may not be combined with r/w in aw"
         , "g+aS"  ‼ "'a' contradicts S in aS"
-        , "g+aST" ‼ "'a' contradicts S,T in aST"
-        , "g+xST" ‼ "'x' contradicts S,T in xST"
-        , "g+xT"  ‼ "'x' contradicts T in xT"
+        , "a+aST" ‼ "'a' contradicts S,T in aST"
+        , "a+xST" ‼ "'x' contradicts S,T in xST"
+        , "o+xT"  ‼ "'x' contradicts T in xT"
+        , "g+t"   ‼ "'t' is not applicable to g in g+t"
+        , "o+S"   ‼ "'S' is not applicable to o in o+S"
 
         , "g+rx" ≈ 0o050
         , "u+rw,g+rw" ≈ 0o660
