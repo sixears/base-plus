@@ -248,6 +248,15 @@ lsModeTests =
 
 ----------------------------------------
 
+{-| Parse the 'who' bit of a chmod spec - the u(ser)/g(roup)/o(ther) or a(ll)
+    character(s).  We fail if:
+    -) any character other than 'u','g','o' or 'a' is seen
+    -) any character is duplicated
+    -) 'a' is specified in addtion to any other character
+
+    The return value is a mask of the relevant bits, e.g., 0o2070 for 'g', being
+    the 'g' bits (0o0070) OR-d with the setuid bit (0o2000).
+-}
 whoParser ∷ Parser Word16
 whoParser = do
   -- in the unlikely event that we add/change this, double-check the
@@ -269,6 +278,10 @@ whoParser = do
            (intersperse '/' $ sort intsct_ugo) ws
   return (foldr ((.|.) ∘ whoBit) 0 ws)
 
+--------------------
+
+{-| Reinterpret a bit mask to say who it applies to u(ser)/g(roup)/o(ther) or
+    a(ll).  This is used for generating nicer error messages. -}
 -- Clearly, if we miss a possibility here, we're in trouble.  By inspection, I
 -- assert that we've covered all the possible values; being the sum "ORs" of the
 -- values that `whoParser` may emit.
@@ -284,6 +297,11 @@ unWho x      = error $ [fmt|unknown unWho: 0o%04o|] x
 
 ----------------------------------------
 
+{-| Parse a special bit specifier ('s'/'S'/'t'/'T'), return the applicable
+    bitmask.  Other characters just return an empty bitmask, so a regular
+    'r'/'w'/'x' doesn't cause an issue.  We could try to catch wacky characters
+    here, but that should be done by refusing to parse them before we get here.
+-}
 specialBit ∷ ℂ → 𝕊 → Word16 → ℂ → Parser Word16
 specialBit op ps who c =
   let w = unWho who
@@ -293,7 +311,7 @@ specialBit op ps who c =
         's' | who .&. 0o0770 ≠ 0 → return $ 0o6000 .&. who
             | otherwise          → fail $ emsg
         -- 't'/'T': sticky (o or 'a')
-        't' | who .&. 0o1000 ≠ 0 → return $ 0o1000 .&. who
+        't' | who .&. 0o0007 ≠ 0 → return $ 0o1000 .&. who
             | otherwise          → fail $ emsg
         _   → return $ 0
 
@@ -480,8 +498,18 @@ chmodModeTests =
         , "+rx"  ≈ 0o555
         , "=rx"  ≈ 0o555
         , "/w"  ≈ 0o555
+        , "u+s"   ≈ 0o4100
+        , "u+S"   ≈ 0o4000
         , "g+s"   ≈ 0o2010
+        , "g+S"   ≈ 0o2000
+        , "ug+s"  ≈ 0o6110
+        , "ug+S"  ≈ 0o6000
         , "o+t"   ≈ 0o1001
+        , "o+T"   ≈ 0o1000
+        , "uo+st" ≈ 0o5101
+        , "uo+ST" ≈ 0o5000
+        , "uo+sT" ≈ 0o5100
+        , "uo+St" ≈ 0o5001
 
         , "ga+rx" ‼ "'a' may not be combined with g in ga"
         , "gg+rx" ‼ "duplicate who specifiers found in 'gg'"
