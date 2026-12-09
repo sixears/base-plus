@@ -23,7 +23,7 @@ import Prelude  ( error )
 -- base --------------------------------
 
 import Control.Applicative  ( optional )
-import Control.Monad        ( fail )
+import Control.Monad.Fail   ( MonadFail( fail ) )
 import Data.Bits            ( complement, (.&.), (.|.), (.>>.) )
 import Data.Char            ( isAlpha, isOctDigit, digitToInt, toLower )
 import Data.Functor         ( void )
@@ -44,7 +44,7 @@ import Data.Containers.ListUtils  ( nubOrd )
 import Data.MoreUnicode.Applicative  ( (⋪), (⋫), (∤) )
 import Data.MoreUnicode.Bool         ( pattern 𝓕, pattern 𝓣 )
 import Data.MoreUnicode.Char         ( ℂ )
-import Data.MoreUnicode.Either       ( 𝔼, pattern 𝓛, pattern 𝓡 )
+import Data.MoreUnicode.Either       ( pattern 𝓛, pattern 𝓡 )
 import Data.MoreUnicode.Functor      ( (⊳) )
 import Data.MoreUnicode.Monoid       ( ф, ю )
 import Data.MoreUnicode.Semigroup    ( (◇) )
@@ -297,7 +297,7 @@ unWho x      = error $ [fmt|unknown unWho: 0o%04o|] x
 
 ----------------------------------------
 
-{-| Parse a special bit specifier ('s'/'S'/'t'/'T'), return the applicable
+{-| Parse a special bit specifier (one of [sStT]), return the applicable
     bitmask.  Other characters just return an empty bitmask, so a regular
     'r'/'w'/'x' doesn't cause an issue.  We could try to catch wacky characters
     here, but that should be done by refusing to parse them before we get here.
@@ -314,6 +314,94 @@ specialBit op ps who c =
         't' | who .&. 0o0007 ≠ 0 → return $ 0o1000 .&. who
             | otherwise          → fail $ emsg
         _   → return $ 0
+
+----------------------------------------
+
+{-| Parse out the perms from the last bit of a chmod clause, e.g., in "g+rwS",
+    the "rwS" bit.  The `who` is used to check that [sStT] are only applied to
+    appropriate users ([tT] to "other", for example).  The "op" value is used
+    only for error messages.  For something like rwS, this should return
+    0o0444 .|. 0o0222 .|. 0o06000 == 0o6666; which is later masked againt the
+    user (g = 0o2070, see `whoParser`) to give 0o2060.  How that value is used
+    depends on the op (the "+" in our example).
+ -}
+permsParser ∷ ℂ → Word16 → Parser Word16
+permsParser op who = do
+  -- Termination test: either the input ended, or next the char is not
+  -- alphabetic. `lookAhead` consumes nothing in either case.
+  let end_of_token ∷ Parser ()
+      end_of_token = eof ∤ void (lookAhead (satisfy (not ∘ isAlpha)))
+
+      -- Map from a perm char (one of [rwxastST]) to its bitmask; which is
+      -- then masked against the 'who'; hence all the possible values of an
+      -- (e.g.,) 'w' are represented here.  Clearly, if this is matched
+      -- against an invalid character, there will be an error
+      perm_bit ∷ ℂ → Word16
+      perm_bit 'r' = 0o0444
+      perm_bit 'w' = 0o0222
+      perm_bit 'x' = 0o0111
+      perm_bit 'a' = 0o0777
+      perm_bit 's' = 0o0110          -- implies x on the affected classes
+      perm_bit 't' = 0o0001          -- ditto, for the sticky variant
+      perm_bit 'S' = 0              -- 'S' contributes no permission bits
+      perm_bit 'T' = 0              -- 'T' contributes no permission bits
+      perm_bit c   = error $ [fmt|chmodMode perm_bit %w|] c
+
+  -- check the oneOf value here against the valid inputs to `perm_bit`
+  ps ∷ 𝕊 ← choice [try (some (oneOf "rwxstSTa") ⋪ end_of_token)]
+  let base     = foldr ((.|.) ∘ perm_bit) 0 ps
+      nub_ps   = nubOrd ps
+      intsct_rwx = intersect nub_ps "rwx"
+      intsct_ST  = intersect nub_ps "ST"
+
+  -- these tests seem a bit agricultural, I had originally had these kinds
+  -- of things fail to parse: but this way, we get much clearer error
+  -- messages
+  specials ← foldM (\ b c → (b .|.) ⊳ specialBit op ps who c) 0 ps
+  when (ỻ nub_ps ≠ ỻ ps) $
+    fail ([fmt|duplicate permissions found in '%s'|] ps)
+  when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_rwx) $
+    fail $ [fmt|'a' may not be combined with %s in %s|]
+           (intersperse '/' $ sort intsct_rwx) ps
+  when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
+    fail $ [fmt|'a' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
+  when ('x' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
+    fail $ [fmt|'x' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
+  return (base .|. specials)
+
+----------------------------------------
+
+{-| apply a clause from the right to some accumulator; so, given (e.g.,)
+    "u=rwS,g=s,o=rT"; each of "u=rwS", "g=s", "o=rT" is a clause; this function
+    applies them one-at-a-time to an accumulator (the input `(m,users_so_far)`).
+
+    We take `(m,users_so_far)` where `m` is the accumulated mode; and apply
+    "`perms` masked by `who`" to that `m` as appropriate to the `op`.  See
+    `chmodMode` for the meanings of the various `op` values.  We keep a track
+    of the users seen so far so that we can error if a clause tries to, e.g.,
+    apply g-w without previously citing g+a or similar.  At this time, we don't
+    check that the specific mode bits - the "-w" in "g+a,g-w" have been set, so
+    "g+rx,g-w" would go unpunished.  Maybe we can fix that in the future.
+ -}
+applyClause ∷ MonadFail η =>
+              (Word16,Word16) → (Word16,ℂ,Word16) → η (Word16,Word16)
+applyClause (m,users_so_far) (who, op, perms) =
+  let pp     = perms .&. who -- the perms; applied to specific user(s)
+      ecl w  = [fmt|attempt to use '-' clause on user %w without prior %s|]
+               (unWho w) "setting clause for this user"
+      result = case op of
+                 -- check these against the valid characters in `op_parser` in
+                 -- `chmodMode`
+                 '+' → 𝓡 $ m .|. pp
+                 '/' → -- 0o0777 to mask out the special bits, which do not
+                       -- partake
+                       𝓡 $ m .|. (complement pp .&. who .&. 0o0777)
+                 '=' → 𝓡 $ m .|. (who .&. pp)
+                 '-' → if users_so_far .&. who ≡ 0
+                       then 𝓛 $ ecl who
+                       else 𝓡 $ m .&. (complement pp)
+                 _   → 𝓛 $ [fmt|chmodMode applyClause op %w|] op
+  in either fail (\ r → return (r,users_so_far .|. who)) result
 
 ----------------------------------------
 
@@ -394,84 +482,23 @@ specialBit op ps who c =
 --   'T' → sticky bit WITHOUT x                (non-standard extension)
 chmodMode ∷ Parser Word16
 chmodMode = do
-  clauses ← chmodClause `sepBy1` char ','
-  result  ← foldM applyClause (0,0) clauses
-  return $ fst result
+  let -- check these against the valid uses in `applyClause`
+      op_parser = oneOf "+-=/"
+
+      chmodClause ∷ Parser (Word16,ℂ,Word16)
+      chmodClause = do
+        who ← option 0o7777 whoParser   -- empty lhs == 'a'
+        op ← op_parser
+        perms ← permsParser op who
+        return (who, op, perms)
+
+  clauses    ← chmodClause `sepBy1` char ','
+  (result,_) ← foldM applyClause (0,0) clauses
+  return $ result
   where
 
-    -- perms at this point is user-generic; it's always 0oXXX
-    applyClause ∷ (Word16,Word16) → (Word16,ℂ,Word16) → Parser (Word16,Word16)
-    applyClause (m,users_so_far) (who, op, perms) =
-      let pp     = perms .&. who -- the perms; applied to specific user(s)
-          ecl w  = [fmt|attempt to use '-' clause on user %w without prior %s|]
-                     (unWho w) "setting clause for this user"
-          result ∷ (𝔼 𝕊 Word16)
-          result = case op of
-                     '+' → 𝓡 $ m .|. pp
-                     '/' → -- 0o0777 to mask out the special bits, which do not
-                           -- partake
-                           𝓡 $ m .|. (complement pp .&. who .&. 0o0777)
-                     '=' → 𝓡 $ m .|. (who .&. pp)
-                     '-' → if users_so_far .&. who ≡ 0
-                           then 𝓛 $ ecl who
-                           else 𝓡 $ m .&. (complement pp)
-                     _   → 𝓛 $ [fmt|chmodMode applyClause op %w|] op
-      in either fail (\ r → return (r,users_so_far .|. who)) result
 
-    opParser = oneOf "+-=/"
-
-    -- Expand s/S/t/T into concrete bits per the who-list.
-    permsParser ∷ ℂ → {- 𝕊 → -} Word16 → Parser Word16
-    permsParser op who = do
-    -- Termination test: either the input ended, or next the char is not
-    -- alphabetic. `lookAhead` consumes nothing in either case.
-      let end_of_token ∷ Parser ()
-          end_of_token = eof ∤ void (lookAhead (satisfy (not ∘ isAlpha)))
-
-      -- ‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼
-
-      -- likewise, sttT don't make sense with x, as sStT imply x or not
-
-      -- ‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼¡‼
-
-      ps ∷ 𝕊 ← choice [try (some (oneOf "rwxstSTa") ⋪ end_of_token)]
-      let nub_ps   = nubOrd ps
-          base     = foldr ((.|.) ∘ permBit)     0 ps
-          intsct_rwx = intersect nub_ps "rwx"
-          intsct_ST  = intersect nub_ps "ST"
-      -- these tests seem a bit agricultural, I had originally had these kinds
-      -- of things fail to parse: but this way, we get much clearer error
-      -- messages
-      -- XXX specials ← foldM (\ b c → return $ b .|. specialBit' who c) 0 ps
-      specials ← foldM (\ b c → (b .|.) ⊳ specialBit op ps who c) 0 ps
-      when (ỻ nub_ps ≠ ỻ ps) $
-        fail ([fmt|duplicate permissions found in '%s'|] ps)
-      when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_rwx) $
-        fail $ [fmt|'a' may not be combined with %s in %s|]
-               (intersperse '/' $ sort intsct_rwx) ps
-      when ('a' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
-        fail $ [fmt|'a' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
-      when ('x' ∈ ps ∧ 0 ≠ ỻ intsct_ST) $
-        fail $ [fmt|'x' contradicts %s in %s|] (intersperse ',' intsct_ST) ps
-      return (base .|. specials)
-
-    permBit ∷ ℂ → Word16
-    permBit 'r' = 0o0444
-    permBit 'w' = 0o0222
-    permBit 'x' = 0o0111
-    permBit 'a' = 0o0777
-    permBit 's' = 0o0110          -- implies x on the affected classes
-    permBit 't' = 0o0001          -- ditto, for the sticky variant
-    permBit 'S' = 0              -- 'S' contributes no permission bits
-    permBit 'T' = 0              -- 'T' contributes no permission bits
-    permBit c   = error $ [fmt|chmodMode permBit op %w|] c
-
-    chmodClause ∷ Parser (Word16,ℂ,Word16)
-    chmodClause = do
-      who ← option 0o7777 whoParser   -- empty lhs == 'a'
-      op ← opParser
-      perms ← permsParser op who
-      return (who, op, perms)
+--------------------
 
 chmodModeTests ∷ TestTree
 chmodModeTests =
