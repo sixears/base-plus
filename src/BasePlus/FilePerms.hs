@@ -11,7 +11,7 @@
 -}
 
 module BasePlus.FilePerms
-  ( parseFilePerms, filePermsParser )
+  ( filePermsParser, parseFilePerms, permLSTxt )
 where
 
 import Base0

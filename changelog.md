@@ -1,3 +1,7 @@
+0.0.8.1 2026-12-09
+==================
+- expert BasePlus.FilePerms.permLSTxt
+
 0.0.8.0 2026-12-09
 ==================
 - +BasePlus.FilePerms
