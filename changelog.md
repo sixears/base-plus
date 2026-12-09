@@ -1,3 +1,7 @@
+0.0.8.0 2026-12-09
+==================
+- +BasePlus.FilePerms
+
 0.0.7.0 2026-11-04
 ==================
 - +BasePlus.BytesParse.{parseBytes,parserBytes}

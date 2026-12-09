@@ -10,9 +10,6 @@
     socket, etc.)
 -}
 
--- !!! XXX !!!
--- update fstat to use this
-
 module BasePlus.FilePerms
   ( parseFilePerms, filePermsParser )
 where
