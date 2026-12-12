@@ -3,7 +3,7 @@
     the use of an 'i' in the multiplier) -}
 
 module BasePlus.BytesParse
-  ( parseBytes, parserBytes )
+  ( parseBytes, parseBytesHelp, parserBytes )
 where
 
 import Base0
@@ -22,12 +22,17 @@ import Data.MoreUnicode.Applicative  ( (∤), (⋪) )
 import Data.MoreUnicode.Either       ( 𝔼, pattern 𝓛, pattern 𝓡 )
 import Data.MoreUnicode.Monoid       ( ф )
 import Data.MoreUnicode.String       ( 𝕊 )
+import Data.MoreUnicode.Text         ( 𝕋 )
 
 -- natural -----------------------------
 
 import Natural ( (⨻) )
 import Natural.BoundedError  ( BoundedError )
 import Natural.Unsigned ( fromI )
+
+-- text --------------------------------
+
+import Data.Text  qualified as  T
 
 -- trifecta ----------------------------
 
@@ -65,13 +70,7 @@ parseMult = let (⨇) ∷ (Num α, Integral α) => α → α → α
 
 ----------------------------------------
 
-{-| Parse bytes into a Word64, as a `Parser`.  The bytes may be represented as
-    a simple non-negative integer, optionally followed by a 'b'; or with an
-    appended multiplier (no spaces), being 'k'/'m'/'g'/'t'/'p'/'e' (for kilo/kibi
-    through to exo/exbi): that multiplier may be followed by an 'i' to ensure
-    power-of-two multipliers (kibibytes, etc.) or not to ensure power-of-ten
-    multipliers (kilobytes, etc.) and again optionally followed by a 'b'.  All
-    parsing of the multiplier is case-insenstive.
+{-| parse bytes into a Word64, as a `Parser`; see `parseBytesHelp` for details
  -}
 parserBytes ∷ Parser Word64
 parserBytes = do
@@ -85,10 +84,24 @@ parserBytes = do
 ----------------------------------------
 
 {-| parse a bytes count like "34", "10Mb", "2GiB", "512", "1T", "300b" - see
-    `parserBytes` for detailed rules -}
+    `parseBytesHelp` for detailed rules -}
 parseBytes ∷ 𝕊 → 𝔼 𝕊 Word64
 parseBytes input = case parseString (parserBytes ⋪ eof) ф input of
                      Success n  →  𝓡 n
                      Failure err → 𝓛 (show err)
+
+----------------------------------------
+
+{-| help text for bytes parsing -}
+parseBytesHelp ∷ 𝕋
+parseBytesHelp = T.unwords $
+  [ "A bytes count: the bytes may be represented as a simple non-negative"
+  , "integer, optionally followed by a 'b'; or with an appended multiplier"
+  , "(no spaces), being 'k'/'m'/'g'/'t'/'p'/'e' (for kilo/kibi through to"
+  , "exo/exbi): that multiplier may be followed by an 'i' to ensure"
+  , "power-of-two multipliers (kibibytes, etc.) or not to ensure power-of-ten"
+  , "multipliers (kilobytes, etc.) and again optionally followed by a 'b'. "
+  , "All parsing of the multiplier is case-insensitive."
+  ]
 
 -- that's all, folks! ----------------------------------------------------------
